@@ -10,6 +10,7 @@ export const ALLOWED_METRICS = [
   'player_runs',
   'most_boundaries',
   'bowler_wickets',
+  'current_lineup',
 ] as const;
 
 export const ALLOWED_INNINGS = ['current', '1', '2', 'both'] as const;

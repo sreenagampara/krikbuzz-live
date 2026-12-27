@@ -108,6 +108,7 @@ export function buildPlannerPrompt(question: string, knownPlayers: string[] = []
     '- "playerName" is required ONLY for "player_runs" and "bowler_wickets"; otherwise it must be null.',
     '- "limit" may be 1 to 5 ONLY for "top_scorer" and "most_boundaries"; otherwise it must be 1.',
     '- Use "both" when the user asks to compare innings 1 and innings 2.',
+    '- Use "current_lineup" with innings "current", playerName null, and limit 1 for questions like "Who is batting now?", "Who is on strike?", "Who is the non-striker?", "Who is bowling now?", "Who is the current batsman?", or "Which players are at the crease?".',
     '- Never include matchId, cycle, collection names, or MongoDB operators.',
   ];
   if (knownPlayers.length > 0) {

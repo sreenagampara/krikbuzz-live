@@ -25,6 +25,14 @@ function hasUsableValue(item: InningsMetricResult): boolean {
 export function verifyQueryResult(result: ExecutedQueryResult): VerifiedQueryResult {
   const withData = result.inningsResults.filter(hasUsableValue);
   if (withData.length === 0) {
+    const hasLegacyOnly = result.inningsResults.some((item) => item.excludedLegacyRecords === true);
+    if (hasLegacyOnly) {
+      return {
+        ok: false,
+        reason:
+          'Historical player identity is unavailable for the earlier legacy deliveries in this innings.',
+      };
+    }
     if (result.playerName) {
       return {
         ok: false,
@@ -33,7 +41,7 @@ export function verifyQueryResult(result: ExecutedQueryResult): VerifiedQueryRes
     }
     return {
       ok: false,
-      reason: 'Not enough match data is available yet to answer that question.',
+      reason: "I can't answer that from the match data currently available.",
     };
   }
 

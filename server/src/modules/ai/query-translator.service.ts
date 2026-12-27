@@ -4,6 +4,8 @@ export type ServerMatchContext = {
   matchId: string;
   cycle: number;
   currentInnings: number;
+  teamA?: string;
+  teamB?: string;
 };
 
 export type TranslatedQuery = {
@@ -15,6 +17,8 @@ export type TranslatedQuery = {
   limit: number;
   maxTimeMs: number;
   maxDocsPerInnings: number;
+  teamA: string;
+  teamB: string;
 };
 
 export const ASK_QUERY_TIMEOUT_MS = 3000;
@@ -48,5 +52,7 @@ export function translateQueryPlan(
     limit: plan.limit,
     maxTimeMs: ASK_QUERY_TIMEOUT_MS,
     maxDocsPerInnings: ASK_MAX_DOCS_PER_INNINGS,
+    teamA: context.teamA ?? 'India',
+    teamB: context.teamB ?? 'Australia',
   };
 }

@@ -37,12 +37,14 @@ export async function answerMatchQuestion(
     matchId,
     cycle: snapshot.cycle,
     currentInnings: snapshot.currentInnings,
+    teamA: match.teamA,
+    teamB: match.teamB,
   });
 
   const executed = await executeQuery(translated);
   const verified = verifyQueryResult(executed);
   if (!verified.ok) {
-    return UNSUPPORTED_ANSWER;
+    return verified.reason;
   }
 
   return generateGroundedAnswer(question, verified.data, options);

@@ -392,4 +392,116 @@ describe('Phase 6B Ask the Match (Dynamic Query-Plan Translator)', () => {
     );
     expect(verifyQueryResult(ambiguousYadav).ok).toBe(false);
   });
+
+  it('supports current_lineup queries distinguishing striker, non-striker, bowler, dismissed, and historical players', async () => {
+    await seedDemoMatch();
+    expect(
+      validateQueryPlan({
+        supported: true,
+        metric: 'current_lineup',
+        innings: 'current',
+        playerName: null,
+        limit: 1,
+      }).ok,
+    ).toBe(true);
+
+    await BallModel.insertMany([
+      {
+        matchId: 'demo', seq: 1, cycle: 1, innings: 1, over: 1, deliveryInOver: 1, legalBallNumber: 1,
+        batter: 'Rohit Sharma', bowler: 'Mitchell Starc', runsOffBat: 0, extraType: null, extraRuns: 0,
+        totalRuns: 0, isLegal: true, isWicket: true, wicketType: 'bowled', playerOut: 'Rohit Sharma',
+        isBoundary: false, countsAsBowlerWicket: true,
+      },
+      {
+        matchId: 'demo', seq: 2, cycle: 1, innings: 1, over: 1, deliveryInOver: 2, legalBallNumber: 2,
+        batter: 'Virat Kohli', bowler: 'Mitchell Starc', runsOffBat: 1, extraType: null, extraRuns: 0,
+        totalRuns: 1, isLegal: true, isWicket: false, wicketType: null, playerOut: null,
+        isBoundary: false, countsAsBowlerWicket: false,
+      },
+    ]);
+
+    const lineupRes = await executeQuery(
+      translateQueryPlan(
+        { supported: true, metric: 'current_lineup', innings: 'current', playerName: null, limit: 1 },
+        { matchId: 'demo', cycle: 1, currentInnings: 1, teamA: 'India', teamB: 'Australia' },
+      ),
+    );
+    expect(lineupRes.inningsResults[0].value).toEqual({
+      striker: 'Yashasvi Jaiswal',
+      nonStriker: 'Virat Kohli',
+      currentBowler: 'Mitchell Starc',
+      dismissed: ['Rohit Sharma'],
+      historicalBatters: ['Rohit Sharma', 'Virat Kohli'],
+      historicalBowlers: ['Mitchell Starc'],
+    });
+    expect(verifyQueryResult(lineupRes).ok).toBe(true);
+  });
+
+  it('excludes legacy placeholder names from top_scorer and most_boundaries rankings', async () => {
+    await seedDemoMatch();
+    await BallModel.insertMany([
+      {
+        matchId: 'demo', seq: 1, cycle: 1, innings: 1, over: 1, deliveryInOver: 1, legalBallNumber: 1,
+        batter: 'India Batter 4', bowler: 'Australia Bowler 2', runsOffBat: 6, extraType: null, extraRuns: 0,
+        totalRuns: 6, isLegal: true, isWicket: false, wicketType: null, playerOut: null,
+        isBoundary: true, countsAsBowlerWicket: false,
+      },
+      {
+        matchId: 'demo', seq: 2, cycle: 1, innings: 1, over: 1, deliveryInOver: 2, legalBallNumber: 2,
+        batter: 'India Batter 4', bowler: 'Australia Bowler 2', runsOffBat: 4, extraType: null, extraRuns: 0,
+        totalRuns: 4, isLegal: true, isWicket: false, wicketType: null, playerOut: null,
+        isBoundary: true, countsAsBowlerWicket: false,
+      },
+      {
+        matchId: 'demo', seq: 3, cycle: 1, innings: 1, over: 1, deliveryInOver: 3, legalBallNumber: 3,
+        batter: 'Virat Kohli', bowler: 'Mitchell Starc', runsOffBat: 4, extraType: null, extraRuns: 0,
+        totalRuns: 4, isLegal: true, isWicket: false, wicketType: null, playerOut: null,
+        isBoundary: true, countsAsBowlerWicket: false,
+      },
+    ]);
+
+    const boundariesRes = await executeQuery(
+      translateQueryPlan(
+        { supported: true, metric: 'most_boundaries', innings: '1', playerName: null, limit: 1 },
+        { matchId: 'demo', cycle: 1, currentInnings: 1 },
+      ),
+    );
+    expect(boundariesRes.inningsResults[0]).toMatchObject({
+      value: [{ name: 'Virat Kohli', value: 1 }],
+      excludedLegacyRecords: true,
+    });
+
+    const topScorerRes = await executeQuery(
+      translateQueryPlan(
+        { supported: true, metric: 'top_scorer', innings: '1', playerName: null, limit: 1 },
+        { matchId: 'demo', cycle: 1, currentInnings: 1 },
+      ),
+    );
+    expect(topScorerRes.inningsResults[0]).toMatchObject({
+      value: [{ name: 'Virat Kohli', value: 4 }],
+      excludedLegacyRecords: true,
+    });
+  });
+
+  it('reports unavailable player identity when only legacy placeholder records exist', async () => {
+    await seedDemoMatch();
+    await BallModel.create({
+      matchId: 'demo', seq: 1, cycle: 1, innings: 1, over: 1, deliveryInOver: 1, legalBallNumber: 1,
+      batter: 'India Batter 4', bowler: 'Australia Bowler 1', runsOffBat: 4, extraType: null, extraRuns: 0,
+      totalRuns: 4, isLegal: true, isWicket: false, wicketType: null, playerOut: null,
+      isBoundary: true, countsAsBowlerWicket: false,
+    });
+
+    const boundariesRes = await executeQuery(
+      translateQueryPlan(
+        { supported: true, metric: 'most_boundaries', innings: '1', playerName: null, limit: 1 },
+        { matchId: 'demo', cycle: 1, currentInnings: 1 },
+      ),
+    );
+    const verified = verifyQueryResult(boundariesRes);
+    expect(verified.ok).toBe(false);
+    if (!verified.ok) {
+      expect(verified.reason).toContain('Historical player identity is unavailable');
+    }
+  });
 });
