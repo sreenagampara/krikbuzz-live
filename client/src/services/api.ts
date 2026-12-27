@@ -112,9 +112,17 @@ export function buildStreamUrl(
   host: string,
   matchId: string,
   since: number,
+  configuredWsUrl?: string,
 ): string {
-  const wsProtocol = protocol === 'https:' ? 'wss:' : 'ws:';
   const safeSince = Number.isInteger(since) && since >= 0 ? since : 0;
+  const trimmedWsUrl = configuredWsUrl?.trim();
+  if (trimmedWsUrl) {
+    const url = new URL(trimmedWsUrl);
+    url.searchParams.set('matchId', matchId);
+    url.searchParams.set('since', String(safeSince));
+    return url.toString();
+  }
+  const wsProtocol = protocol === 'https:' ? 'wss:' : 'ws:';
   return `${wsProtocol}//${host}/ws?matchId=${encodeURIComponent(matchId)}&since=${safeSince}`;
 }
 
@@ -254,7 +262,13 @@ export function connectMatchStream(
   onOpen: () => void,
   onClose: () => void,
 ): WebSocket {
-  const url = buildStreamUrl(window.location.protocol, window.location.host, matchId, since);
+  const url = buildStreamUrl(
+    window.location.protocol,
+    window.location.host,
+    matchId,
+    since,
+    import.meta.env.VITE_WS_URL,
+  );
   const socket = new WebSocket(url);
   socket.onopen = onOpen;
   socket.onmessage = (message) => {

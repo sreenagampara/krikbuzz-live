@@ -32,6 +32,32 @@ describe('client API and reconnect helpers', () => {
     );
   });
 
+  it('uses configured VITE_WS_URL for production WebSocket connections and falls back to same-origin when blank', () => {
+    expect(
+      buildStreamUrl(
+        'https:',
+        'krikbuzz-live.vercel.app',
+        'demo',
+        12,
+        'wss://krikbuzz-live-pipe.onrender.com/ws',
+      ),
+    ).toBe('wss://krikbuzz-live-pipe.onrender.com/ws?matchId=demo&since=12');
+
+    expect(
+      buildStreamUrl(
+        'https:',
+        'krikbuzz-live.vercel.app',
+        'demo',
+        -3,
+        'wss://krikbuzz-live-pipe.onrender.com/ws',
+      ),
+    ).toBe('wss://krikbuzz-live-pipe.onrender.com/ws?matchId=demo&since=0');
+
+    expect(buildStreamUrl('http:', 'localhost:5173', 'demo', 5, '   ')).toBe(
+      'ws://localhost:5173/ws?matchId=demo&since=5',
+    );
+  });
+
   it('computes exponential reconnect backoff capped at MAX_RECONNECT_DELAY_MS', () => {
     expect(getReconnectDelayMs(0)).toBe(1000);
     expect(getReconnectDelayMs(1)).toBe(2000);
