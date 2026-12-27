@@ -2,6 +2,7 @@ import { Router, type Response } from 'express';
 import { z } from 'zod';
 import { requireAuth, type AuthenticatedRequest } from '../../middleware/auth.js';
 import { MatchNotFoundError, getMatchSnapshot } from '../matches/matchService.js';
+import { getMatchKnownPlayers } from '../matches/rosters.js';
 import { UNSUPPORTED_ANSWER, generateGroundedAnswer } from './answer-generator.service.js';
 import { executeQuery } from './query-executor.service.js';
 import { AskUnavailableError, generateQueryPlan, type AskModelOptions } from './query-planner.service.js';
@@ -20,9 +21,13 @@ export async function answerMatchQuestion(
   question: string,
   options?: AskModelOptions,
 ): Promise<string> {
-  const { snapshot } = await getMatchSnapshot(matchId);
+  const { match, snapshot } = await getMatchSnapshot(matchId);
+  const knownPlayers = getMatchKnownPlayers(match.teamA, match.teamB);
 
-  const rawPlan = await generateQueryPlan(question, options);
+  const rawPlan = await generateQueryPlan(question, {
+    ...options,
+    knownPlayers,
+  });
   const validated = validateQueryPlan(rawPlan);
   if (!validated.ok || !validated.plan.supported) {
     return UNSUPPORTED_ANSWER;

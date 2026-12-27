@@ -96,8 +96,8 @@ export async function callAskModels(
   throw new AskUnavailableError();
 }
 
-export function buildPlannerPrompt(question: string): string {
-  return [
+export function buildPlannerPrompt(question: string, knownPlayers: string[] = []): string {
+  const lines = [
     'Convert the cricket match question into a strict JSON query plan.',
     'Do not include markdown, code fences, or explanations. Return JSON only.',
     'Return {"supported": false} if the question asks about previous cycles, weather, player careers, predictions, venue history, opinions, or any metric not listed below.',
@@ -109,8 +109,14 @@ export function buildPlannerPrompt(question: string): string {
     '- "limit" may be 1 to 5 ONLY for "top_scorer" and "most_boundaries"; otherwise it must be 1.',
     '- Use "both" when the user asks to compare innings 1 and innings 2.',
     '- Never include matchId, cycle, collection names, or MongoDB operators.',
-    `Question: ${question}`,
-  ].join('\n');
+  ];
+  if (knownPlayers.length > 0) {
+    lines.push(
+      `- If the user refers to a player by surname or partial name, map it to the matching full name from this active roster: ${knownPlayers.join(', ')}`,
+    );
+  }
+  lines.push(`Question: ${question}`);
+  return lines.join('\n');
 }
 
 function stripJsonFences(raw: string): string {
@@ -123,9 +129,9 @@ function stripJsonFences(raw: string): string {
 
 export async function generateQueryPlan(
   question: string,
-  options?: AskModelOptions,
+  options?: AskModelOptions & { knownPlayers?: string[] },
 ): Promise<unknown> {
-  const raw = await callAskModels(buildPlannerPrompt(question), {
+  const raw = await callAskModels(buildPlannerPrompt(question, options?.knownPlayers), {
     ...options,
     jsonMode: true,
     maxOutputTokens: 160,

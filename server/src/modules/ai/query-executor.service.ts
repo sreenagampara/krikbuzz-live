@@ -38,14 +38,39 @@ function selectTopWithTies(counts: Record<string, number>, limit: number): Ranke
   return sorted.filter((entry) => entry.value >= cutoff);
 }
 
+function resolvePlayerName(candidates: Iterable<string>, requestedName: string | null): string | null {
+  if (!requestedName) {
+    return null;
+  }
+  const needle = requestedName.trim().toLowerCase();
+  if (!needle) {
+    return null;
+  }
+  const list = [...new Set(candidates)];
+
+  const exact = list.find((name) => name.toLowerCase() === needle);
+  if (exact) {
+    return exact;
+  }
+
+  const surnameMatches = list.filter((name) => {
+    const parts = name.trim().toLowerCase().split(/\s+/);
+    return parts.length > 1 && parts[parts.length - 1] === needle;
+  });
+  if (surnameMatches.length === 1) {
+    return surnameMatches[0];
+  }
+
+  return null;
+}
+
 function findPlayerValue(
   counts: Record<string, number>,
   requestedName: string,
 ): { matched: string | null; value: number | null } {
-  const needle = requestedName.trim().toLowerCase();
-  const exact = Object.keys(counts).find((key) => key.toLowerCase() === needle);
-  if (exact) {
-    return { matched: exact, value: counts[exact] };
+  const matched = resolvePlayerName(Object.keys(counts), requestedName);
+  if (matched) {
+    return { matched, value: counts[matched] };
   }
   return { matched: null, value: null };
 }
@@ -79,10 +104,7 @@ function computeMetricForInnings(
     case 'most_boundaries':
       return { innings, ballCount: balls.length, value: selectTopWithTies(stats.boundaries, limit) };
     case 'player_runs': {
-      const allBatters = new Set(balls.map((ball) => ball.batter));
-      const matched = playerName
-        ? [...allBatters].find((name) => name.toLowerCase() === playerName.trim().toLowerCase()) ?? null
-        : null;
+      const matched = resolvePlayerName(balls.map((ball) => ball.batter), playerName);
       if (!matched) {
         return { innings, ballCount: balls.length, value: null, playerMatched: null };
       }
@@ -90,10 +112,7 @@ function computeMetricForInnings(
       return { innings, ballCount: balls.length, value: found.value ?? 0, playerMatched: matched };
     }
     case 'bowler_wickets': {
-      const allBowlers = new Set(balls.map((ball) => ball.bowler));
-      const matched = playerName
-        ? [...allBowlers].find((name) => name.toLowerCase() === playerName.trim().toLowerCase()) ?? null
-        : null;
+      const matched = resolvePlayerName(balls.map((ball) => ball.bowler), playerName);
       if (!matched) {
         return { innings, ballCount: balls.length, value: null, playerMatched: null };
       }

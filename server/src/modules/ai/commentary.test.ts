@@ -303,4 +303,29 @@ describe('Phase 6A AI ball-by-ball commentary', () => {
       commentary: 'Huge six launched straight over long-on!',
     });
   });
+
+  it('includes real batter and bowler names in commentary prompts', () => {
+    const prompt = buildBallCommentaryPrompt({
+      matchId: 'demo',
+      cycle: 1,
+      innings: 1,
+      seq: 10,
+      over: 2,
+      deliveryInOver: 4,
+      batter: 'Virat Kohli',
+      bowler: 'Pat Cummins',
+      runsOffBat: 4,
+      extraType: null,
+      extraRuns: 0,
+      totalRuns: 4,
+      isLegal: true,
+      isWicket: false,
+      wicketType: null,
+      playerOut: null,
+      isBoundary: true,
+    });
+    expect(prompt).toContain('Batter: Virat Kohli');
+    expect(prompt).toContain('Bowler: Pat Cummins');
+    expect(prompt).toContain('Over 2.4');
+  });
 });

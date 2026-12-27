@@ -337,4 +337,59 @@ describe('Phase 6B Ask the Match (Dynamic Query-Plan Translator)', () => {
     expect(errRes.status).toBe(503);
     expect(errRes.body).toEqual({ error: 'Ask the Match is temporarily unavailable' });
   });
+
+  it('resolves unambiguous player surnames against stored full names and refuses ambiguous/unknown names', async () => {
+    await seedDemoMatch();
+    await BallModel.insertMany([
+      {
+        matchId: 'demo', seq: 1, cycle: 1, innings: 1, over: 1, deliveryInOver: 1, legalBallNumber: 1,
+        batter: 'Virat Kohli', bowler: 'Pat Cummins', runsOffBat: 4, extraType: null, extraRuns: 0,
+        totalRuns: 4, isLegal: true, isWicket: false, wicketType: null, playerOut: null,
+        isBoundary: true, countsAsBowlerWicket: false,
+      },
+      {
+        matchId: 'demo', seq: 2, cycle: 1, innings: 1, over: 1, deliveryInOver: 2, legalBallNumber: 2,
+        batter: 'Virat Kohli', bowler: 'Pat Cummins', runsOffBat: 0, extraType: null, extraRuns: 0,
+        totalRuns: 0, isLegal: true, isWicket: true, wicketType: 'caught', playerOut: 'Virat Kohli',
+        isBoundary: false, countsAsBowlerWicket: true,
+      },
+      {
+        // Two players share surname "Yadav" -> ambiguous, must NOT guess
+        matchId: 'demo', seq: 3, cycle: 1, innings: 1, over: 1, deliveryInOver: 3, legalBallNumber: 3,
+        batter: 'Suryakumar Yadav', bowler: 'Pat Cummins', runsOffBat: 6, extraType: null, extraRuns: 0,
+        totalRuns: 6, isLegal: true, isWicket: false, wicketType: null, playerOut: null,
+        isBoundary: true, countsAsBowlerWicket: false,
+      },
+      {
+        matchId: 'demo', seq: 4, cycle: 1, innings: 1, over: 1, deliveryInOver: 4, legalBallNumber: 4,
+        batter: 'Kuldeep Yadav', bowler: 'Pat Cummins', runsOffBat: 1, extraType: null, extraRuns: 0,
+        totalRuns: 1, isLegal: true, isWicket: false, wicketType: null, playerOut: null,
+        isBoundary: false, countsAsBowlerWicket: false,
+      },
+    ]);
+
+    const kohliRuns = await executeQuery(
+      translateQueryPlan(
+        { supported: true, metric: 'player_runs', innings: '1', playerName: 'Kohli', limit: 1 },
+        { matchId: 'demo', cycle: 1, currentInnings: 1 },
+      ),
+    );
+    expect(kohliRuns.inningsResults[0]).toMatchObject({ value: 4, playerMatched: 'Virat Kohli' });
+
+    const cumminsWickets = await executeQuery(
+      translateQueryPlan(
+        { supported: true, metric: 'bowler_wickets', innings: '1', playerName: 'Cummins', limit: 1 },
+        { matchId: 'demo', cycle: 1, currentInnings: 1 },
+      ),
+    );
+    expect(cumminsWickets.inningsResults[0]).toMatchObject({ value: 1, playerMatched: 'Pat Cummins' });
+
+    const ambiguousYadav = await executeQuery(
+      translateQueryPlan(
+        { supported: true, metric: 'player_runs', innings: '1', playerName: 'Yadav', limit: 1 },
+        { matchId: 'demo', cycle: 1, currentInnings: 1 },
+      ),
+    );
+    expect(verifyQueryResult(ambiguousYadav).ok).toBe(false);
+  });
 });

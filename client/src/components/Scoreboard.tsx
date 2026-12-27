@@ -16,7 +16,9 @@ export function Scoreboard({ snapshot, recentBalls, streamOpen }: ScoreboardProp
       <div className="scoreboard-head">
         <div>
           <p className="eyebrow">
-            {snapshot ? `Cycle ${snapshot.cycle} · Innings ${snapshot.currentInnings}` : 'Match Centre'}
+            {snapshot
+              ? `Simulated demo · Cycle ${snapshot.cycle} · Innings ${snapshot.currentInnings}`
+              : 'Simulated demo · Match Centre'}
           </p>
           <h2 className="match-title">
             {snapshot ? `${snapshot.teamA} vs ${snapshot.teamB}` : 'Loading match…'}

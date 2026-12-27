@@ -1,6 +1,8 @@
 import { activeViewerCount, broadcastBall, broadcastMatchEvent } from '../../websocket/registry.js';
+import { BallModel } from '../../models/Ball.js';
 import { enqueueBallCommentary } from '../ai/commentary.js';
 import { generateDelivery } from '../matches/delivery.js';
+import type { StoredBall } from '../matches/scoring.js';
 import { getOpenedEvent, hasPredictions } from '../predictions/predictionService.js';
 import {
   commitDelivery,
@@ -160,7 +162,23 @@ async function tick(matchId: string, state: SimulatorState): Promise<void> {
     if (state.stopped || simulators.get(matchId) !== state) {
       return;
     }
-    const draft = generateDelivery(snapshot, match.teamA, match.teamB);
+    const currentInningsBalls = await BallModel.find({
+      matchId,
+      cycle: snapshot.cycle,
+      innings: snapshot.currentInnings,
+    })
+      .sort({ seq: 1 })
+      .lean();
+    if (state.stopped || simulators.get(matchId) !== state) {
+      return;
+    }
+    const draft = generateDelivery(
+      snapshot,
+      match.teamA,
+      match.teamB,
+      Math.random,
+      currentInningsBalls as StoredBall[],
+    );
     const { ball, predictionEvents } = await commitDelivery(matchId, draft);
     if (state.stopped || simulators.get(matchId) !== state) {
       return;
