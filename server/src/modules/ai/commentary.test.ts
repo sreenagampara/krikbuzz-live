@@ -26,11 +26,16 @@ import {
   enqueueBallCommentary,
   generateCommentaryForBall,
   getCommentaryConfig,
+  getCommentaryShutdownGraceMs,
   isHttpStatusRetryable,
   parseRetryAfterMs,
   recoverPendingCommentary,
   resetCommentaryState,
+  runCommentaryRecoverySweep,
   sanitizeCommentary,
+  shutdownCommentary,
+  startPeriodicCommentaryRecovery,
+  stopPeriodicCommentaryRecovery,
 } from './commentary.js';
 
 function okResponse(text: string): Response {
@@ -418,6 +423,7 @@ describe('Phase 6A AI ball-by-ball commentary', () => {
         'COMMENTARY_TIMEOUT_MS',
         'COMMENTARY_MAX_RETRY_DELAY_MS',
         'COMMENTARY_MODEL_COOLDOWN_MS',
+        'COMMENTARY_RECOVERY_INTERVAL_MS',
       ]) {
         setEnv(name, undefined);
       }
@@ -432,6 +438,8 @@ describe('Phase 6A AI ball-by-ball commentary', () => {
         timeoutMs: 20_000,
         maxRetryDelayMs: 15_000,
         modelCooldownMs: 15_000,
+        recoveryIntervalMs: 30_000,
+        maxPendingMs: 90_000,
       });
     });
 
@@ -462,6 +470,15 @@ describe('Phase 6A AI ball-by-ball commentary', () => {
       }
       setEnv('COMMENTARY_MAX_QUEUE_SIZE', '5');
       expect(getCommentaryConfig(logger).maxQueueSize).toBe(5);
+      for (const bad of ['0', '-5', 'NaN', '999', '300001']) {
+        setEnv('COMMENTARY_RECOVERY_INTERVAL_MS', bad);
+        expect(getCommentaryConfig(logger).recoveryIntervalMs).toBe(30_000);
+      }
+      setEnv('COMMENTARY_RECOVERY_INTERVAL_MS', '5000');
+      expect(getCommentaryConfig(logger)).toMatchObject({
+        recoveryIntervalMs: 5_000,
+        maxPendingMs: 15_000,
+      });
       expect(logs.filter((log) => log.entry.event === 'commentary_config_invalid').length).toBeGreaterThan(10);
     });
 
@@ -1385,12 +1402,592 @@ describe('Phase 6A AI ball-by-ball commentary', () => {
         await generateCommentaryForBall(ball2, options);
         const cooldowns = logs.filter((log) => log.entry.event === 'commentary_model_cooldown');
         expect(cooldowns).toHaveLength(1);
-        expect(cooldowns[0].entry).toMatchObject({
-          model: MODEL_A,
-          reason: 'repeated_http_503',
-          attempt: interruption === 'different_failure' ? 1 : 2,
-        });
-      },
-    );
+          expect(cooldowns[0].entry).toMatchObject({
+            model: MODEL_A,
+            reason: 'repeated_http_503',
+            attempt: interruption === 'different_failure' ? 1 : 2,
+          });
+        },
+      );
+
+    it('atomically fails a pending ball whose attempts are exhausted and broadcasts once', async () => {
+      await seedDemoMatch();
+      const { ball } = await commitDelivery('demo', normalDraft(4));
+      await BallModel.updateOne(
+        { _id: ball._id },
+        { $set: { commentaryAttempts: MAX_COMMENTARY_ATTEMPTS } },
+      );
+      const broadcastEvents: Array<Record<string, unknown>> = [];
+      const fetchFn = vi.fn(async () => okResponse('should not be called'));
+      const { logs, logger } = captureLogs();
+      const options: CommentaryOptions = {
+        apiKey: SECRET,
+        models: MODELS,
+        backoffMs: [0, 0],
+        fetchFn: fetchFn as unknown as typeof fetch,
+        broadcast: (_matchId, event) => broadcastEvents.push(event),
+        logger,
+      };
+
+      const result = await generateCommentaryForBall(ball, options);
+      expect(result).toEqual({ status: 'failed', commentary: null });
+      expect(fetchFn).not.toHaveBeenCalled();
+      expect((await BallModel.findOne({ _id: ball._id }))?.commentaryStatus).toBe('failed');
+      expect(broadcastEvents).toEqual([
+        { type: 'commentary', seq: ball.seq, commentary: null, commentaryStatus: 'failed' },
+      ]);
+      expect(
+        logs.some(
+          (log) =>
+            log.entry.event === 'commentary_marked_failed' &&
+            log.entry.reason === 'attempts_exhausted' &&
+            log.entry.seq === ball.seq,
+        ),
+      ).toBe(true);
+
+      const duplicate = await generateCommentaryForBall(ball, options);
+      expect(duplicate).toEqual({ status: 'failed', commentary: null });
+      expect(broadcastEvents).toHaveLength(1);
+    });
+
+    it('recovers pending balls after a simulated crash with partial or exhausted attempts', async () => {
+      await seedDemoMatch();
+      const { ball: partialBall } = await commitDelivery('demo', normalDraft(1));
+      const { ball: exhaustedBall } = await commitDelivery('demo', normalDraft(4));
+      await BallModel.updateOne({ _id: partialBall._id }, { $set: { commentaryAttempts: 2 } });
+      await BallModel.updateOne(
+        { _id: exhaustedBall._id },
+        { $set: { commentaryAttempts: MAX_COMMENTARY_ATTEMPTS } },
+      );
+      const broadcastEvents: Array<Record<string, unknown>> = [];
+      const fetchFn = vi.fn(async () => okResponse('Recovered after crash'));
+      const options: CommentaryOptions = {
+        apiKey: SECRET,
+        models: MODELS,
+        backoffMs: [0, 0],
+        modelCooldownMs: 60_000,
+        fetchFn: fetchFn as unknown as typeof fetch,
+        broadcast: (_matchId, event) => broadcastEvents.push(event),
+      };
+
+      const recovered = await recoverPendingCommentary('demo', options);
+      expect(recovered).toBe(2);
+      await vi.waitFor(async () => {
+        expect((await BallModel.findOne({ _id: partialBall._id }))?.commentaryStatus).toBe('ready');
+        expect((await BallModel.findOne({ _id: exhaustedBall._id }))?.commentaryStatus).toBe('failed');
+      });
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      expect(broadcastEvents).toEqual([
+        { type: 'commentary', seq: exhaustedBall.seq, commentary: null, commentaryStatus: 'failed' },
+        { type: 'commentary', seq: partialBall.seq, commentary: 'Recovered after crash', commentaryStatus: 'ready' },
+      ]);
+      expect(await BallModel.countDocuments({ matchId: 'demo', commentaryStatus: 'pending' })).toBe(0);
+    });
+
+    it('periodically recovers a ball rejected by a saturated queue and stops cleanly', async () => {
+      await seedDemoMatch();
+      const { ball: ball1 } = await commitDelivery('demo', normalDraft(1));
+      const { ball: ball2 } = await commitDelivery('demo', normalDraft(4));
+      const { ball: ball3 } = await commitDelivery('demo', normalDraft(6));
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      let calls = 0;
+      const fetchFn = vi.fn(async () => {
+        calls += 1;
+        if (calls === 1) {
+          await firstGate;
+        }
+        return okResponse('Recovered from periodic sweep');
+      });
+      const { logs, logger } = captureLogs();
+      const options: CommentaryOptions = {
+        apiKey: SECRET,
+        models: [MODEL_A],
+        backoffMs: [0, 0],
+        fetchFn: fetchFn as unknown as typeof fetch,
+        broadcast: () => {},
+        logger,
+        maxConcurrentJobs: 1,
+        maxQueueSize: 1,
+        recoveryIntervalMs: 60,
+        maxPendingMs: 5_000,
+      };
+
+      enqueueBallCommentary(ball1, options);
+      enqueueBallCommentary(ball2, options);
+      enqueueBallCommentary(ball3, options);
+      await vi.waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(1));
+      expect((await BallModel.findOne({ _id: ball3._id }))?.commentaryStatus).toBe('pending');
+
+      const stop = startPeriodicCommentaryRecovery('demo', options);
+      releaseFirst();
+      await vi.waitFor(
+        async () => {
+          expect(await BallModel.countDocuments({ matchId: 'demo', commentaryStatus: 'ready' })).toBe(3);
+        },
+        { timeout: 5_000 },
+      );
+      stop();
+      stopPeriodicCommentaryRecovery('demo');
+
+      expect(logs.some((log) => log.entry.event === 'commentary_recovery_sweep_started')).toBe(true);
+      expect(logs.some((log) => log.entry.event === 'commentary_recovery_sweep_completed')).toBe(true);
+      expect(
+        logs.some(
+          (log) =>
+            log.entry.event === 'commentary_recovery_job_enqueued' && log.entry.seq === ball3.seq,
+        ),
+      ).toBe(true);
+      expect(JSON.stringify(logs)).not.toContain(SECRET);
+    });
+
+    it('prevents duplicate recovery jobs and overlapping recovery sweeps', async () => {
+      await seedDemoMatch();
+      const { ball } = await commitDelivery('demo', normalDraft(4));
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const fetchFn = vi.fn(async () => {
+        await gate;
+        return okResponse('Only once');
+      });
+      const { logs, logger } = captureLogs();
+      const options: CommentaryOptions = {
+        apiKey: SECRET,
+        models: [MODEL_A],
+        backoffMs: [0, 0],
+        fetchFn: fetchFn as unknown as typeof fetch,
+        broadcast: () => {},
+        logger,
+      };
+
+      enqueueBallCommentary(ball, options);
+      const [first, second] = await Promise.all([
+        runCommentaryRecoverySweep('demo', options),
+        runCommentaryRecoverySweep('demo', options),
+      ]);
+      expect(first.enqueued + second.enqueued).toBeLessThanOrEqual(1);
+      await vi.waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(1));
+
+      release();
+      await vi.waitFor(async () => {
+        expect((await BallModel.findOne({ _id: ball._id }))?.commentaryStatus).toBe('ready');
+      });
+      expect(
+        logs.filter(
+          (log) => log.entry.event === 'commentary_job_enqueued' && log.entry.seq === ball.seq,
+        ),
+      ).toHaveLength(1);
+    });
+
+    it('prefers a healthy alternate model based on provider availability history', async () => {
+      await seedDemoMatch();
+      const { ball: degradedBall } = await commitDelivery('demo', normalDraft(1));
+      const { ball: nextBall } = await commitDelivery('demo', normalDraft(4));
+      const calledModels: string[] = [];
+      let calls = 0;
+      const fetchFn = vi.fn(async (url: string | URL) => {
+        calls += 1;
+        const model = String(url).includes(MODEL_A) ? MODEL_A : MODEL_B;
+        calledModels.push(model);
+        if (calls === 1) {
+          return errorResponse(400);
+        }
+        return okResponse('Healthy alternate wins');
+      });
+
+      const first = await generateCommentaryForBall(degradedBall, {
+        apiKey: SECRET,
+        models: [MODEL_A],
+        backoffMs: [0, 0],
+        fetchFn: fetchFn as unknown as typeof fetch,
+        broadcast: () => {},
+      });
+      expect(first.status).toBe('failed');
+
+      calledModels.length = 0;
+      const second = await generateCommentaryForBall(nextBall, {
+        apiKey: SECRET,
+        models: MODELS,
+        backoffMs: [0, 0],
+        fetchFn: fetchFn as unknown as typeof fetch,
+        broadcast: () => {},
+      });
+      expect(second.status).toBe('ready');
+      expect(calledModels).toEqual([MODEL_B]);
+    });
+
+    it('fails a permanently saturated pending ball after the max pending wait', async () => {
+      await seedDemoMatch();
+      const { ball: ball1 } = await commitDelivery('demo', normalDraft(1));
+      const { ball: ball2 } = await commitDelivery('demo', normalDraft(4));
+      const { ball: ball3 } = await commitDelivery('demo', normalDraft(6));
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      let calls = 0;
+      const fetchFn = vi.fn(async () => {
+        calls += 1;
+        if (calls === 1) {
+          await firstGate;
+        }
+        return okResponse('Line');
+      });
+      const broadcastEvents: Array<Record<string, unknown>> = [];
+      const { logs, logger } = captureLogs();
+      const options: CommentaryOptions = {
+        apiKey: SECRET,
+        models: [MODEL_A],
+        backoffMs: [0, 0],
+        fetchFn: fetchFn as unknown as typeof fetch,
+        broadcast: (_matchId, event) => broadcastEvents.push(event),
+        logger,
+        maxConcurrentJobs: 1,
+        maxQueueSize: 1,
+        maxPendingMs: 10,
+      };
+
+      enqueueBallCommentary(ball1, options);
+      enqueueBallCommentary(ball2, options);
+      enqueueBallCommentary(ball3, options);
+      await vi.waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(1));
+      expect(
+        logs.some(
+          (log) =>
+            log.entry.event === 'commentary_queue_saturated' &&
+            log.entry.seq === ball3.seq &&
+            log.entry.activeJobs === 1 &&
+            log.entry.queuedJobs === 1 &&
+            log.entry.maxQueueSize === 1,
+        ),
+      ).toBe(true);
+
+      releaseFirst();
+      await vi.waitFor(async () => {
+        expect((await BallModel.findOne({ _id: ball2._id }))?.commentaryStatus).toBe('ready');
+      });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      const result = await runCommentaryRecoverySweep('demo', options);
+      expect(result.terminalized).toBe(1);
+      expect((await BallModel.findOne({ _id: ball3._id }))?.commentaryStatus).toBe('failed');
+      expect(broadcastEvents).toContainEqual({
+        type: 'commentary',
+        seq: ball3.seq,
+        commentary: null,
+        commentaryStatus: 'failed',
+      });
+      expect(await BallModel.countDocuments({ matchId: 'demo', commentaryStatus: 'pending' })).toBe(0);
+      expect(JSON.stringify(logs)).not.toContain(SECRET);
+    });
+
+    it('emits structured lifecycle logs without leaking secrets', async () => {
+      await seedDemoMatch();
+      const { ball } = await commitDelivery('demo', normalDraft(4));
+      const { logs, logger } = captureLogs();
+      const fetchFn = vi.fn(async () => errorResponse(503, '0'));
+      const options: CommentaryOptions = {
+        apiKey: SECRET,
+        models: [MODEL_A],
+        backoffMs: [0, 0],
+        fetchFn: fetchFn as unknown as typeof fetch,
+        broadcast: () => {},
+        logger,
+      };
+
+      enqueueBallCommentary(ball, options);
+      await vi.waitFor(async () => {
+        expect((await BallModel.findOne({ _id: ball._id }))?.commentaryStatus).toBe('failed');
+      });
+
+      const events = logs.map((log) => log.entry.event);
+      expect(events).toContain('commentary_job_enqueued');
+      expect(events).toContain('commentary_job_started');
+      expect(events).toContain('commentary_attempt_started');
+      expect(events).toContain('commentary_generation_failed');
+      expect(events).toContain('commentary_retry_scheduled');
+      expect(events).toContain('commentary_marked_failed');
+      expect(logs.some((log) => log.entry.event === 'commentary_attempt_started' && log.entry.seq === ball.seq && log.entry.model === MODEL_A)).toBe(true);
+      expect(logs.some((log) => log.entry.event === 'commentary_retry_scheduled' && log.entry.waitMs === 0)).toBe(true);
+      expect(JSON.stringify(logs)).not.toContain(SECRET);
+    });
+
+    it('defines the compound commentary recovery index', async () => {
+      expect(await BallModel.collection.indexExists('matchId_1_commentaryStatus_1_seq_1')).toBe(true);
+    });
+
+    it('reads a bounded shutdown grace period from the environment', () => {
+      setEnv('COMMENTARY_SHUTDOWN_GRACE_MS', 'bad');
+      expect(getCommentaryShutdownGraceMs()).toBe(5_000);
+      setEnv('COMMENTARY_SHUTDOWN_GRACE_MS', '0');
+      expect(getCommentaryShutdownGraceMs()).toBe(0);
+      setEnv('COMMENTARY_SHUTDOWN_GRACE_MS', '30001');
+      expect(getCommentaryShutdownGraceMs()).toBe(5_000);
+      setEnv('COMMENTARY_SHUTDOWN_GRACE_MS', '1200');
+      expect(getCommentaryShutdownGraceMs()).toBe(1_200);
+    });
+
+    it('reaches eligible pending records beyond the first batch without duplicate jobs', async () => {
+      await seedDemoMatch();
+      const balls = [];
+      for (let i = 1; i <= 105; i += 1) {
+        balls.push((await commitDelivery('demo', normalDraft(i))).ball);
+      }
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const fetchFn = vi.fn(async () => {
+        await gate;
+        return okResponse('Recovered deep ball');
+      });
+      const { logs, logger } = captureLogs();
+      const options: CommentaryOptions = {
+        apiKey: SECRET,
+        models: [MODEL_A],
+        backoffMs: [0, 0],
+        fetchFn: fetchFn as unknown as typeof fetch,
+        broadcast: () => {},
+        logger,
+        maxConcurrentJobs: 1,
+        maxQueueSize: 200,
+      };
+
+      for (const ball of balls.slice(0, 100)) {
+        enqueueBallCommentary(ball, options);
+      }
+      await vi.waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(1));
+
+      const result = await runCommentaryRecoverySweep('demo', options);
+      expect(result.enqueued).toBe(5);
+      expect(result.inspected).toBe(105);
+      expect(result.pages).toBeGreaterThanOrEqual(2);
+      expect(
+        logs.some((log) => log.entry.event === 'commentary_recovery_job_enqueued' && log.entry.seq === 101),
+      ).toBe(true);
+      expect(
+        logs.some((log) => log.entry.event === 'commentary_recovery_job_enqueued' && log.entry.seq === 105),
+      ).toBe(true);
+
+      release();
+      await vi.waitFor(
+        async () => {
+          expect(await BallModel.countDocuments({ matchId: 'demo', commentaryStatus: 'ready' })).toBe(105);
+        },
+        { timeout: 10_000 },
+      );
+      expect(fetchFn).toHaveBeenCalledTimes(105);
+    });
+
+    it('prunes stale saturation timestamps for balls that are no longer pending', async () => {
+      await seedDemoMatch();
+      const { ball: ball1 } = await commitDelivery('demo', normalDraft(1));
+      const { ball: ball2 } = await commitDelivery('demo', normalDraft(4));
+      const { ball: ball3 } = await commitDelivery('demo', normalDraft(6));
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const fetchFn = vi.fn(async () => {
+        await gate;
+        return okResponse('Line');
+      });
+      const { logs, logger } = captureLogs();
+      const options: CommentaryOptions = {
+        apiKey: SECRET,
+        models: [MODEL_A],
+        backoffMs: [0, 0],
+        fetchFn: fetchFn as unknown as typeof fetch,
+        broadcast: () => {},
+        logger,
+        maxConcurrentJobs: 1,
+        maxQueueSize: 1,
+        maxPendingMs: 10,
+      };
+
+      enqueueBallCommentary(ball1, options);
+      enqueueBallCommentary(ball2, options);
+      enqueueBallCommentary(ball3, options);
+      await vi.waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(1));
+      expect(
+        logs.some(
+          (log) => log.entry.event === 'commentary_queue_saturated' && log.entry.seq === ball3.seq,
+        ),
+      ).toBe(true);
+
+      await BallModel.updateOne({ _id: ball3._id }, { $set: { commentaryStatus: 'failed' } });
+      release();
+      await vi.waitFor(async () => {
+        expect((await BallModel.findOne({ _id: ball2._id }))?.commentaryStatus).toBe('ready');
+      });
+
+      const result = await runCommentaryRecoverySweep('demo', options);
+      expect(result.pruned).toBe(1);
+      expect(logs.some((log) => log.entry.event === 'commentary_saturation_pruned' && log.entry.pruned === 1)).toBe(true);
+      expect(logs.filter((log) => log.entry.event === 'commentary_marked_failed' && log.entry.seq === ball3.seq)).toHaveLength(0);
+    });
+
+    it('preserves active saturation entries while the rejected ball remains pending', async () => {
+      await seedDemoMatch();
+      const { ball: ball1 } = await commitDelivery('demo', normalDraft(1));
+      const { ball: ball2 } = await commitDelivery('demo', normalDraft(4));
+      const { ball: ball3 } = await commitDelivery('demo', normalDraft(6));
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const fetchFn = vi.fn(async () => {
+        await gate;
+        return okResponse('Line');
+      });
+      const broadcastEvents: Array<Record<string, unknown>> = [];
+      const { logs, logger } = captureLogs();
+      const options: CommentaryOptions = {
+        apiKey: SECRET,
+        models: [MODEL_A],
+        backoffMs: [0, 0],
+        fetchFn: fetchFn as unknown as typeof fetch,
+        broadcast: (_matchId, event) => broadcastEvents.push(event),
+        logger,
+        maxConcurrentJobs: 1,
+        maxQueueSize: 1,
+        maxPendingMs: 60_000,
+      };
+
+      enqueueBallCommentary(ball1, options);
+      enqueueBallCommentary(ball2, options);
+      enqueueBallCommentary(ball3, options);
+      await vi.waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(1));
+
+      const first = await runCommentaryRecoverySweep('demo', options);
+      expect(first.pruned).toBe(0);
+      expect(first.terminalized).toBe(0);
+      expect((await BallModel.findOne({ _id: ball3._id }))?.commentaryStatus).toBe('pending');
+
+      const second = await runCommentaryRecoverySweep('demo', { ...options, maxPendingMs: 0 });
+      expect(second.terminalized).toBe(1);
+      expect((await BallModel.findOne({ _id: ball3._id }))?.commentaryStatus).toBe('failed');
+      expect(broadcastEvents).toContainEqual({
+        type: 'commentary',
+        seq: ball3.seq,
+        commentary: null,
+        commentaryStatus: 'failed',
+      });
+      expect(logs.some((log) => log.entry.event === 'commentary_marked_failed' && log.entry.reason === 'queue_saturation_timeout')).toBe(true);
+
+      release();
+      await vi.waitFor(async () => {
+        expect(await BallModel.countDocuments({ matchId: 'demo', commentaryStatus: 'ready' })).toBe(2);
+      });
+    });
+
+    it('drains active commentary jobs within the grace period and stops accepting new work', async () => {
+      await seedDemoMatch();
+      const { ball } = await commitDelivery('demo', normalDraft(4));
+      const { ball: ignored } = await commitDelivery('demo', normalDraft(4));
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const fetchFn = vi.fn(async () => {
+        await gate;
+        return okResponse('Drained line');
+      });
+      const { logs, logger } = captureLogs();
+      const options: CommentaryOptions = {
+        apiKey: SECRET,
+        models: [MODEL_A],
+        backoffMs: [0, 0],
+        fetchFn: fetchFn as unknown as typeof fetch,
+        broadcast: () => {},
+        logger,
+      };
+
+      enqueueBallCommentary(ball, options);
+      await vi.waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(1));
+
+      const drainPromise = shutdownCommentary(2_000, logger);
+      enqueueBallCommentary(ignored, options);
+      expect(await runCommentaryRecoverySweep('demo', options)).toMatchObject({
+        inspected: 0,
+        enqueued: 0,
+        terminalized: 0,
+        pruned: 0,
+      });
+      release();
+
+      const result = await drainPromise;
+      expect(result.finished).toBe(true);
+      expect(result.remaining).toBe(0);
+      expect(logs.some((log) => log.entry.event === 'commentary_shutdown_drain_completed')).toBe(true);
+      expect((await BallModel.findOne({ _id: ball._id }))?.commentaryStatus).toBe('ready');
+      expect((await BallModel.findOne({ _id: ignored._id }))?.commentaryStatus).toBe('pending');
+    });
+
+    it('bounds shutdown when active jobs do not finish within the grace period', async () => {
+      await seedDemoMatch();
+      const { ball } = await commitDelivery('demo', normalDraft(4));
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const fetchFn = vi.fn(async () => {
+        await gate;
+        return okResponse('Slow line');
+      });
+      const { logs, logger } = captureLogs();
+      const options: CommentaryOptions = {
+        apiKey: SECRET,
+        models: [MODEL_A],
+        backoffMs: [0, 0],
+        fetchFn: fetchFn as unknown as typeof fetch,
+        broadcast: () => {},
+        logger,
+      };
+
+      enqueueBallCommentary(ball, options);
+      await vi.waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(1));
+
+      const startedAt = Date.now();
+      try {
+        const result = await shutdownCommentary(40, logger);
+        expect(result.finished).toBe(false);
+        expect(result.remaining).toBe(1);
+        expect(Date.now() - startedAt).toBeLessThan(1_000);
+        expect(logs.some((log) => log.entry.event === 'commentary_shutdown_drain_timeout')).toBe(true);
+      } finally {
+        release();
+      }
+    });
+
+    it('stops the periodic recovery timer during shutdown', async () => {
+      await seedDemoMatch();
+      const { ball } = await commitDelivery('demo', normalDraft(4));
+      await BallModel.updateOne({ _id: ball._id }, { $set: { commentaryAttempts: MAX_COMMENTARY_ATTEMPTS } });
+      const { logs, logger } = captureLogs();
+      const options: CommentaryOptions = {
+        apiKey: SECRET,
+        models: [MODEL_A],
+        backoffMs: [0, 0],
+        fetchFn: vi.fn() as unknown as typeof fetch,
+        broadcast: () => {},
+        logger,
+        recoveryIntervalMs: 30,
+      };
+
+      startPeriodicCommentaryRecovery('demo', options);
+      await vi.waitFor(
+        () => expect(logs.filter((log) => log.entry.event === 'commentary_recovery_sweep_started').length).toBeGreaterThanOrEqual(1),
+        { timeout: 2_000 },
+      );
+      await shutdownCommentary(100, logger);
+      const sweepsAtShutdown = logs.filter((log) => log.entry.event === 'commentary_recovery_sweep_started').length;
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      expect(logs.filter((log) => log.entry.event === 'commentary_recovery_sweep_started')).toHaveLength(sweepsAtShutdown);
+      expect((await BallModel.findOne({ _id: ball._id }))?.commentaryStatus).toBe('failed');
+    });
   });
 });

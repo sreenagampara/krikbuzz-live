@@ -133,6 +133,7 @@ const ballSchema = new mongoose.Schema(
 );
 
 ballSchema.index({ matchId: 1, seq: 1 }, { unique: true });
+ballSchema.index({ matchId: 1, commentaryStatus: 1, seq: 1 });
 ballSchema.index({ matchId: 1, cycle: 1, innings: 1, over: 1 });
 ballSchema.index({ matchId: 1, cycle: 1, innings: 1, batter: 1 });
 

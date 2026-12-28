@@ -66,6 +66,13 @@ export function unregisterViewer(viewer: ViewerConnection): void {
   }
 }
 
+function closeUnusableViewer(viewer: ViewerConnection): void {
+  unregisterViewer(viewer);
+  if (viewer.socket.readyState === WebSocket.OPEN) {
+    viewer.socket.terminate();
+  }
+}
+
 function sendEvent(viewer: ViewerConnection, event: BallEvent): void {
   const { socket } = viewer;
   if (socket.readyState !== WebSocket.OPEN) {
@@ -73,13 +80,12 @@ function sendEvent(viewer: ViewerConnection, event: BallEvent): void {
     return;
   }
   if (socket.bufferedAmount > MAX_BUFFERED_BYTES) {
-    socket.terminate();
-    unregisterViewer(viewer);
+    closeUnusableViewer(viewer);
     return;
   }
   socket.send(JSON.stringify(event), (error) => {
     if (error) {
-      unregisterViewer(viewer);
+      closeUnusableViewer(viewer);
     }
   });
   viewer.lastSentSeq = Math.max(viewer.lastSentSeq, event.seq);
@@ -106,13 +112,12 @@ function sendMatchEvent(viewer: ViewerConnection, payload: string): void {
     return;
   }
   if (socket.bufferedAmount > MAX_BUFFERED_BYTES) {
-    socket.terminate();
-    unregisterViewer(viewer);
+    closeUnusableViewer(viewer);
     return;
   }
   socket.send(payload, (error) => {
     if (error) {
-      unregisterViewer(viewer);
+      closeUnusableViewer(viewer);
     }
   });
 }
@@ -183,10 +188,19 @@ export async function replayForViewer(viewer: ViewerConnection): Promise<void> {
   }
 }
 
-export function closeAllViewers(): void {
+export function closeAllViewers(terminateAfterMs = 250): void {
   for (const viewers of viewersByMatch.values()) {
     for (const viewer of [...viewers]) {
-      viewer.socket.close(1001, 'Server shutting down');
+      const { socket } = viewer;
+      socket.close(1001, 'Server shutting down');
+      if (terminateAfterMs >= 0 && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CLOSING)) {
+        const timer = setTimeout(() => {
+          if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CLOSING) {
+            socket.terminate();
+          }
+        }, terminateAfterMs);
+        timer.unref();
+      }
     }
   }
   viewersByMatch.clear();
@@ -268,7 +282,7 @@ async function handleConnection(
     ws.close(1008, 'Read-only connection');
   });
   ws.on('error', () => {
-    unregisterViewer(viewer);
+    closeUnusableViewer(viewer);
   });
   ws.on('close', () => {
     unregisterViewer(viewer);

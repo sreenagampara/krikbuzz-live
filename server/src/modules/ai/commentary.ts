@@ -9,6 +9,15 @@ export const DEFAULT_COMMENTARY_TIMEOUT_MS = 20_000;
 export const DEFAULT_COMMENTARY_MAX_RETRY_DELAY_MS = 15_000;
 export const DEFAULT_COMMENTARY_MODEL_COOLDOWN_MS = 15_000;
 const DEFAULT_COMMENTARY_MAX_QUEUE_SIZE = 200;
+const DEFAULT_COMMENTARY_RECOVERY_INTERVAL_MS = 30_000;
+const MIN_RECOVERY_INTERVAL_MS = 1_000;
+const MAX_RECOVERY_INTERVAL_MS = 300_000;
+const DEFAULT_COMMENTARY_SHUTDOWN_GRACE_MS = 5_000;
+const MAX_COMMENTARY_SHUTDOWN_GRACE_MS = 30_000;
+const MIN_MAX_PENDING_MS = 1_000;
+const RECOVERY_BATCH_SIZE = 100;
+const RECOVERY_MAX_SCAN_PAGES = 25;
+const SATURATION_PRUNE_LIMIT = 100;
 const MAX_CONCURRENT_JOBS_LIMIT = 10;
 const MAX_QUEUE_SIZE_LIMIT = 1000;
 const MAX_COMMENTARY_LENGTH = 220;
@@ -61,6 +70,8 @@ export type CommentaryOptions = {
   modelCooldownMs?: number;
   maxConcurrentJobs?: number;
   maxQueueSize?: number;
+  recoveryIntervalMs?: number;
+  maxPendingMs?: number;
   logger?: CommentaryLogger;
   now?: () => number;
   jitter?: () => number;
@@ -72,6 +83,8 @@ export type CommentaryConfig = {
   maxRetryDelayMs: number;
   modelCooldownMs: number;
   maxQueueSize: number;
+  recoveryIntervalMs: number;
+  maxPendingMs: number;
 };
 
 export class CommentaryProviderError extends Error {
@@ -112,15 +125,22 @@ const defaultLogger: CommentaryLogger = (level, entry) => {
 
 let roundRobinIndex = 0;
 let activeJobs = 0;
+let acceptingCommentaryJobs = true;
 const queuedJobs: Array<() => void> = [];
+const queuedKeys = new Set<string>();
+const activeJobPromises = new Set<Promise<void>>();
 const inFlightKeys = new Set<string>();
 const pendingSleepResolvers = new Set<() => void>();
+const recoveryTimers = new Map<string, NodeJS.Timeout>();
+const saturationFirstSeen = new Map<string, number>();
+let recoverySweepActive = false;
 
 type ModelCooldownState = {
   until: number;
   consecutive503: number;
 };
 const modelCooldowns = new Map<string, ModelCooldownState>();
+const modelRecentFailures = new Map<string, number>();
 
 function commentaryJobKey(ball: { matchId: string; cycle: number; innings: number; seq: number }): string {
   return `${ball.matchId}:${ball.cycle}:${ball.innings}:${ball.seq}`;
@@ -165,6 +185,13 @@ function readBoundedEnvInt(
 }
 
 export function getCommentaryConfig(logger: CommentaryLogger = defaultLogger): CommentaryConfig {
+  const recoveryIntervalMs = readBoundedEnvInt(
+    'COMMENTARY_RECOVERY_INTERVAL_MS',
+    DEFAULT_COMMENTARY_RECOVERY_INTERVAL_MS,
+    MIN_RECOVERY_INTERVAL_MS,
+    MAX_RECOVERY_INTERVAL_MS,
+    logger,
+  );
   return {
     maxConcurrentJobs: readBoundedEnvInt(
       'COMMENTARY_MAX_CONCURRENT_JOBS',
@@ -195,7 +222,19 @@ export function getCommentaryConfig(logger: CommentaryLogger = defaultLogger): C
       MAX_QUEUE_SIZE_LIMIT,
       logger,
     ),
+    recoveryIntervalMs,
+    maxPendingMs: Math.max(recoveryIntervalMs * 3, MIN_MAX_PENDING_MS),
   };
+}
+
+export function getCommentaryShutdownGraceMs(logger: CommentaryLogger = defaultLogger): number {
+  return readBoundedEnvInt(
+    'COMMENTARY_SHUTDOWN_GRACE_MS',
+    DEFAULT_COMMENTARY_SHUTDOWN_GRACE_MS,
+    0,
+    MAX_COMMENTARY_SHUTDOWN_GRACE_MS,
+    logger,
+  );
 }
 
 export function getConfiguredCommentaryModels(): string[] {
@@ -496,12 +535,34 @@ function selectOrderedModels(models: string[], nowMs: number): string[] {
   return [...models.slice(start), ...models.slice(0, start)];
 }
 
-function selectAttemptModels(orderedModels: string[], nowMs: number): string[] {
+function selectAttemptModels(
+  orderedModels: string[],
+  nowMs: number,
+  lastFailedModel: string | null = null,
+  failureCounts?: Map<string, number>,
+  globalFailureCounts?: Map<string, number>,
+): string[] {
   const eligible = orderedModels.filter((model) => !isModelCoolingDown(model, nowMs));
   if (eligible.length > 0) {
-    return eligible;
+    return [...eligible].sort((a, b) => {
+      const countDiff = (failureCounts?.get(a) ?? 0) - (failureCounts?.get(b) ?? 0);
+      if (countDiff !== 0) {
+        return countDiff;
+      }
+      const globalDiff = (globalFailureCounts?.get(a) ?? 0) - (globalFailureCounts?.get(b) ?? 0);
+      if (globalDiff !== 0) {
+        return globalDiff;
+      }
+      const lastFailedDiff = (a === lastFailedModel ? 1 : 0) - (b === lastFailedModel ? 1 : 0);
+      if (lastFailedDiff !== 0) {
+        return lastFailedDiff;
+      }
+      return orderedModels.indexOf(a) - orderedModels.indexOf(b);
+    });
   }
-  return [...orderedModels].sort((a, b) => cooldownUntil(a, nowMs) - cooldownUntil(b, nowMs));
+  return [...orderedModels].sort(
+    (a, b) => cooldownUntil(a, nowMs) - cooldownUntil(b, nowMs) || orderedModels.indexOf(a) - orderedModels.indexOf(b),
+  );
 }
 
 export function computeCommentaryWaitMs(
@@ -546,39 +607,131 @@ function runWithConcurrencyCap(
   task: () => Promise<void>,
   maxJobs: number,
   maxQueueSize: number,
+  maxPendingMs: number,
   context: { matchId: string; cycle: number; innings: number; seq: number },
   logger: CommentaryLogger,
-): boolean {
+): 'started' | 'queued' | 'rejected' {
   const start = () => {
     activeJobs += 1;
-    void Promise.resolve()
+    const key = commentaryJobKey(context);
+    queuedKeys.delete(key);
+    saturationFirstSeen.delete(key);
+    logger('info', {
+      event: 'commentary_job_started',
+      ...context,
+      activeJobs,
+      queuedJobs: queuedJobs.length,
+      maxQueueSize,
+    });
+    let promise: Promise<void> | undefined;
+    promise = Promise.resolve()
       .then(task)
       .catch(() => {})
       .finally(() => {
         activeJobs = Math.max(0, activeJobs - 1);
+        if (promise) {
+          activeJobPromises.delete(promise);
+        }
         const next = queuedJobs.shift();
-        if (next) {
+        if (next && acceptingCommentaryJobs) {
           next();
         }
       });
+    activeJobPromises.add(promise);
   };
 
   if (activeJobs < maxJobs) {
     start();
-    return true;
+    return 'started';
   }
   if (queuedJobs.length >= maxQueueSize) {
+    const key = commentaryJobKey(context);
+    const nowMs = Date.now();
+    const firstSeen = saturationFirstSeen.get(key) ?? nowMs;
+    saturationFirstSeen.set(key, firstSeen);
     logger('warn', {
       event: 'commentary_queue_saturated',
       ...context,
       activeJobs,
       queuedJobs: queuedJobs.length,
       maxQueueSize,
+      maxPendingMs,
+      alreadyWaitingMs: nowMs - firstSeen,
     });
-    return false;
+    return 'rejected';
   }
+  saturationFirstSeen.delete(commentaryJobKey(context));
   queuedJobs.push(start);
-  return true;
+  return 'queued';
+}
+
+async function markBallFailed(
+  input: BallCommentaryInput,
+  broadcast: (matchId: string, event: Record<string, unknown>) => void,
+  logger: CommentaryLogger,
+  startedAt: number,
+  errorCode: string | null,
+  reason: string,
+  now: () => number,
+): Promise<{ status: CommentaryStatus; commentary: string | null }> {
+  const context = { matchId: input.matchId, cycle: input.cycle, innings: input.innings, seq: input.seq };
+  const failed = await BallModel.findOneAndUpdate(
+    {
+      matchId: input.matchId,
+      cycle: input.cycle,
+      innings: input.innings,
+      seq: input.seq,
+      commentaryStatus: 'pending',
+    },
+    { $set: { commentary: null, commentaryStatus: 'failed' } },
+    { returnDocument: 'after' },
+  );
+  if (failed) {
+    saturationFirstSeen.delete(commentaryJobKey(input));
+    logger('error', {
+      event: 'commentary_marked_failed',
+      ...context,
+      reason,
+      errorCode,
+      durationMs: Math.max(0, now() - startedAt),
+    });
+    broadcast(input.matchId, {
+      type: 'commentary',
+      seq: input.seq,
+      commentary: null,
+      commentaryStatus: 'failed',
+    });
+    return { status: 'failed', commentary: null };
+  }
+  const latest = await BallModel.findOne({ matchId: input.matchId, seq: input.seq })
+    .select('commentary commentaryStatus')
+    .lean();
+  return {
+    status: (latest?.commentaryStatus as CommentaryStatus | undefined) ?? 'failed',
+    commentary: latest?.commentary ?? null,
+  };
+}
+
+function toBallCommentaryInput(ball: BallDocument): BallCommentaryInput {
+  return {
+    matchId: ball.matchId,
+    cycle: ball.cycle,
+    innings: ball.innings,
+    seq: ball.seq,
+    over: ball.over,
+    deliveryInOver: ball.deliveryInOver,
+    batter: ball.batter,
+    bowler: ball.bowler,
+    runsOffBat: ball.runsOffBat,
+    extraType: ball.extraType ?? null,
+    extraRuns: ball.extraRuns,
+    totalRuns: ball.totalRuns,
+    isLegal: ball.isLegal,
+    isWicket: ball.isWicket,
+    wicketType: ball.wicketType ?? null,
+    playerOut: ball.playerOut ?? null,
+    isBoundary: ball.isBoundary,
+  };
 }
 
 export async function generateCommentaryForBall(
@@ -598,6 +751,7 @@ export async function generateCommentaryForBall(
   const modelCooldownMs = options?.modelCooldownMs ?? config.modelCooldownMs;
   const now = options?.now ?? Date.now;
   const jitter = options?.jitter ?? Math.random;
+  const startedAt = now();
   const context = { matchId: ball.matchId, cycle: ball.cycle, innings: ball.innings, seq: ball.seq };
 
   const existing = await BallModel.findOne({
@@ -615,14 +769,20 @@ export async function generateCommentaryForBall(
   if (existing.commentaryStatus === 'ready') {
     return { status: 'ready', commentary: existing.commentary ?? null };
   }
-  if (existing.commentaryStatus === 'failed' || existing.commentaryAttempts >= MAX_COMMENTARY_ATTEMPTS) {
+  if (existing.commentaryStatus === 'failed') {
     return { status: 'failed', commentary: null };
+  }
+  if (existing.commentaryAttempts >= MAX_COMMENTARY_ATTEMPTS) {
+    return markBallFailed(ball, broadcast, logger, startedAt, null, 'attempts_exhausted', now);
   }
 
   const prompt = buildBallCommentaryPrompt(ball);
   const orderedModels = apiKey && models.length > 0 ? selectOrderedModels(models, now()) : [];
   const maxProviderCalls = Math.max(0, MAX_COMMENTARY_ATTEMPTS - existing.commentaryAttempts);
   let providerCalls = 0;
+  let lastFailure: CommentaryProviderError | null = null;
+  let lastFailedModel: string | null = null;
+  const modelFailureCounts = new Map<string, number>();
 
   for (
     let attempt = existing.commentaryAttempts;
@@ -652,27 +812,39 @@ export async function generateCommentaryForBall(
     }
 
     let generated: string | null = null;
-    let lastFailure: CommentaryProviderError | null = null;
     let previousModel: string | null = null;
+    let successfulModel: string | null = null;
     const attemptNumber = claimed.commentaryAttempts;
     const attemptTried = new Set<string>();
 
     while (providerCalls < maxProviderCalls) {
       const nowMs = now();
-      const candidates =
-        attemptTried.size === 0
-          ? selectAttemptModels(orderedModels, nowMs)
-          : orderedModels.filter((model) => !attemptTried.has(model) && !isModelCoolingDown(model, nowMs));
+      const candidates: string[] = selectAttemptModels(
+        orderedModels,
+        nowMs,
+        lastFailedModel,
+        modelFailureCounts,
+        modelRecentFailures,
+      ).filter((model) => !attemptTried.has(model));
       const model = candidates[0];
       if (!model) {
         break;
       }
       attemptTried.add(model);
       providerCalls += 1;
+      logger('info', {
+        event: 'commentary_attempt_started',
+        ...context,
+        model,
+        attempt: attemptNumber,
+        providerCall: providerCalls,
+      });
 
       try {
         generated = await callModel(model, prompt, apiKey ?? '', baseUrl, fetchFn, timeoutMs);
         modelCooldowns.delete(model);
+        modelRecentFailures.delete(model);
+        successfulModel = model;
         if (attemptTried.size > 1) {
           logger('info', {
             event: 'commentary_model_fallback_succeeded',
@@ -695,6 +867,7 @@ export async function generateCommentaryForBall(
           errorMessage: sanitizeErrorMessage(providerError.message, apiKey),
           durationMs: providerError.durationMs,
           attempt: attemptNumber,
+          providerCall: providerCalls,
           retryable: providerError.retryable,
           retryAfterMs: providerError.retryAfterMs,
         });
@@ -708,6 +881,9 @@ export async function generateCommentaryForBall(
         );
         lastFailure = providerError;
         previousModel = model;
+        lastFailedModel = model;
+        modelFailureCounts.set(model, (modelFailureCounts.get(model) ?? 0) + 1);
+        modelRecentFailures.set(model, (modelRecentFailures.get(model) ?? 0) + 1);
         if (!providerError.retryable && attemptTried.size >= 2) {
           break;
         }
@@ -727,6 +903,15 @@ export async function generateCommentaryForBall(
         { returnDocument: 'after' },
       );
       if (saved) {
+        saturationFirstSeen.delete(commentaryJobKey(ball));
+        logger('info', {
+          event: 'commentary_completed',
+          ...context,
+          model: successfulModel,
+          attempt: attemptNumber,
+          providerCalls,
+          durationMs: Math.max(0, now() - startedAt),
+        });
         broadcast(ball.matchId, {
           type: 'commentary',
           seq: ball.seq,
@@ -769,53 +954,35 @@ export async function generateCommentaryForBall(
       maxRetryDelayMs,
       jitter,
     );
+    logger('info', {
+      event: 'commentary_retry_scheduled',
+      ...context,
+      attempt: attemptNumber,
+      waitMs,
+      errorCode: lastFailure?.errorCode ?? null,
+      retryAfterMs: lastFailure?.retryAfterMs ?? null,
+    });
     if (waitMs > 0) {
       await sleep(waitMs);
     }
   }
 
-  const failed = await BallModel.findOneAndUpdate(
-    {
-      matchId: ball.matchId,
-      cycle: ball.cycle,
-      innings: ball.innings,
-      seq: ball.seq,
-      commentaryStatus: 'pending',
-    },
-    { $set: { commentary: null, commentaryStatus: 'failed' } },
-    { returnDocument: 'after' },
+  return markBallFailed(
+    ball,
+    broadcast,
+    logger,
+    startedAt,
+    lastFailure?.errorCode ?? null,
+    lastFailure ? 'provider_exhausted' : 'no_eligible_models',
+    now,
   );
-  if (failed) {
-    broadcast(ball.matchId, {
-      type: 'commentary',
-      seq: ball.seq,
-      commentary: null,
-      commentaryStatus: 'failed',
-    });
-  }
-  return { status: 'failed', commentary: null };
 }
 
 export function enqueueBallCommentary(ball: BallDocument, options?: CommentaryOptions): void {
-  const input: BallCommentaryInput = {
-    matchId: ball.matchId,
-    cycle: ball.cycle,
-    innings: ball.innings,
-    seq: ball.seq,
-    over: ball.over,
-    deliveryInOver: ball.deliveryInOver,
-    batter: ball.batter,
-    bowler: ball.bowler,
-    runsOffBat: ball.runsOffBat,
-    extraType: ball.extraType ?? null,
-    extraRuns: ball.extraRuns,
-    totalRuns: ball.totalRuns,
-    isLegal: ball.isLegal,
-    isWicket: ball.isWicket,
-    wicketType: ball.wicketType ?? null,
-    playerOut: ball.playerOut ?? null,
-    isBoundary: ball.isBoundary,
-  };
+  if (!acceptingCommentaryJobs) {
+    return;
+  }
+  const input = toBallCommentaryInput(ball);
   const key = commentaryJobKey(input);
   if (inFlightKeys.has(key)) {
     return;
@@ -825,6 +992,7 @@ export function enqueueBallCommentary(ball: BallDocument, options?: CommentaryOp
   const config = getCommentaryConfig(logger);
   const maxJobs = options?.maxConcurrentJobs ?? config.maxConcurrentJobs;
   const maxQueueSize = options?.maxQueueSize ?? config.maxQueueSize;
+  const maxPendingMs = options?.maxPendingMs ?? config.maxPendingMs;
   const context = { matchId: input.matchId, cycle: input.cycle, innings: input.innings, seq: input.seq };
   const admitted = runWithConcurrencyCap(
     async () => {
@@ -833,10 +1001,7 @@ export function enqueueBallCommentary(ball: BallDocument, options?: CommentaryOp
       } catch (error) {
         logger('error', {
           event: 'commentary_job_error',
-          matchId: input.matchId,
-          cycle: input.cycle,
-          innings: input.innings,
-          seq: input.seq,
+          ...context,
           errorCode: 'UNEXPECTED_ERROR',
           errorMessage: sanitizeErrorMessage(
             error instanceof Error ? error.message : String(error),
@@ -845,15 +1010,211 @@ export function enqueueBallCommentary(ball: BallDocument, options?: CommentaryOp
         });
       } finally {
         inFlightKeys.delete(key);
+        queuedKeys.delete(key);
       }
     },
     maxJobs,
     maxQueueSize,
+    maxPendingMs,
     context,
     logger,
   );
-  if (admitted) {
+  if (admitted !== 'rejected') {
     inFlightKeys.add(key);
+    if (admitted === 'queued') {
+      queuedKeys.add(key);
+    }
+    logger('info', {
+      event: 'commentary_job_enqueued',
+      ...context,
+      activeJobs,
+      queuedJobs: queuedJobs.length,
+      maxQueueSize,
+      queued: admitted === 'queued',
+    });
+  }
+}
+
+async function pruneSaturationTracking(matchId: string, logger: CommentaryLogger, limit: number): Promise<number> {
+  const prefix = `${matchId}:`;
+  const candidates = [...saturationFirstSeen.entries()]
+    .filter(([key]) => key.startsWith(prefix))
+    .sort((a, b) => a[1] - b[1])
+    .slice(0, limit);
+  if (candidates.length === 0) {
+    return 0;
+  }
+  const selectors = candidates.map(([key]) => {
+    const [cycle, innings, seq] = key.slice(prefix.length).split(':').map(Number);
+    return { cycle, innings, seq };
+  });
+  const pending = await BallModel.find({ matchId, commentaryStatus: 'pending', $or: selectors })
+    .select('cycle innings seq')
+    .lean();
+  const pendingKeys = new Set(
+    pending.map((ball) => commentaryJobKey({ matchId, cycle: ball.cycle, innings: ball.innings, seq: ball.seq })),
+  );
+  let removed = 0;
+  for (const [key] of candidates) {
+    if (!pendingKeys.has(key)) {
+      saturationFirstSeen.delete(key);
+      removed += 1;
+    }
+  }
+  logger('info', { event: 'commentary_saturation_pruned', matchId, pruned: removed, inspected: candidates.length });
+  return removed;
+}
+
+export async function runCommentaryRecoverySweep(
+  matchId: string,
+  options?: CommentaryOptions,
+): Promise<{ inspected: number; enqueued: number; terminalized: number; pruned: number; pages: number }> {
+  if (recoverySweepActive || !acceptingCommentaryJobs) {
+    return { inspected: 0, enqueued: 0, terminalized: 0, pruned: 0, pages: 0 };
+  }
+  recoverySweepActive = true;
+  const logger = options?.logger ?? defaultLogger;
+  const broadcast = options?.broadcast ?? broadcastMatchEvent;
+  const config = getCommentaryConfig(logger);
+  const maxPendingMs = options?.maxPendingMs ?? config.maxPendingMs;
+  const startedAt = Date.now();
+  logger('info', { event: 'commentary_recovery_sweep_started', matchId });
+  try {
+    let cursorSeq = 0;
+    let inspected = 0;
+    let handled = 0;
+    let pages = 0;
+    let enqueued = 0;
+    let terminalized = 0;
+
+    while (handled < RECOVERY_BATCH_SIZE && pages < RECOVERY_MAX_SCAN_PAGES) {
+      const page = await BallModel.find({
+        matchId,
+        commentaryStatus: 'pending',
+        seq: { $gt: cursorSeq },
+      })
+        .sort({ seq: 1 })
+        .limit(RECOVERY_BATCH_SIZE);
+      pages += 1;
+      if (page.length === 0) {
+        break;
+      }
+      for (const ball of page) {
+        inspected += 1;
+        cursorSeq = ball.seq;
+        const input = toBallCommentaryInput(ball);
+        const key = commentaryJobKey(input);
+        const context = { matchId: input.matchId, cycle: input.cycle, innings: input.innings, seq: input.seq };
+        if (inFlightKeys.has(key)) {
+          continue;
+        }
+        handled += 1;
+        if (ball.commentaryAttempts >= MAX_COMMENTARY_ATTEMPTS) {
+          const result = await markBallFailed(
+            input,
+            broadcast,
+            logger,
+            startedAt,
+            null,
+            'attempts_exhausted_recovery',
+            Date.now,
+          );
+          if (result.status === 'failed') {
+            terminalized += 1;
+          }
+          saturationFirstSeen.delete(key);
+        } else {
+          const firstSeen = saturationFirstSeen.get(key);
+          if (firstSeen !== undefined && Date.now() - firstSeen >= maxPendingMs) {
+            const result = await markBallFailed(
+              input,
+              broadcast,
+              logger,
+              firstSeen,
+              null,
+              'queue_saturation_timeout',
+              Date.now,
+            );
+            if (result.status === 'failed') {
+              terminalized += 1;
+            }
+            saturationFirstSeen.delete(key);
+          } else {
+            enqueueBallCommentary(ball, options);
+            if (inFlightKeys.has(key)) {
+              enqueued += 1;
+              logger('info', {
+                event: 'commentary_recovery_job_enqueued',
+                ...context,
+                attempts: ball.commentaryAttempts,
+                activeJobs,
+                queuedJobs: queuedJobs.length,
+                maxQueueSize: options?.maxQueueSize ?? config.maxQueueSize,
+              });
+            }
+          }
+        }
+        if (handled >= RECOVERY_BATCH_SIZE) {
+          break;
+        }
+      }
+      if (page.length < RECOVERY_BATCH_SIZE) {
+        break;
+      }
+    }
+
+    let pruned = 0;
+    try {
+      pruned = await pruneSaturationTracking(matchId, logger, SATURATION_PRUNE_LIMIT);
+    } catch (error) {
+      logger('warn', {
+        event: 'commentary_saturation_prune_error',
+        matchId,
+        errorMessage: sanitizeErrorMessage(error instanceof Error ? error.message : String(error), options?.apiKey),
+      });
+    }
+    logger('info', {
+      event: 'commentary_recovery_sweep_completed',
+      matchId,
+      inspected,
+      enqueued,
+      terminalized,
+      pruned,
+      pages,
+      durationMs: Date.now() - startedAt,
+    });
+    return { inspected, enqueued, terminalized, pruned, pages };
+  } finally {
+    recoverySweepActive = false;
+  }
+}
+
+export function startPeriodicCommentaryRecovery(
+  matchId: string,
+  options?: CommentaryOptions,
+): () => void {
+  stopPeriodicCommentaryRecovery(matchId);
+  const logger = options?.logger ?? defaultLogger;
+  const config = getCommentaryConfig(logger);
+  const intervalMs = options?.recoveryIntervalMs ?? config.recoveryIntervalMs;
+  const timer = setInterval(() => {
+    void runCommentaryRecoverySweep(matchId, options).catch((error) => {
+      logger('error', {
+        event: 'commentary_recovery_sweep_error',
+        matchId,
+        errorMessage: sanitizeErrorMessage(error instanceof Error ? error.message : String(error), options?.apiKey),
+      });
+    });
+  }, intervalMs);
+  recoveryTimers.set(matchId, timer);
+  return () => stopPeriodicCommentaryRecovery(matchId);
+}
+
+export function stopPeriodicCommentaryRecovery(matchId: string): void {
+  const timer = recoveryTimers.get(matchId);
+  if (timer) {
+    clearInterval(timer);
+    recoveryTimers.delete(matchId);
   }
 }
 
@@ -861,23 +1222,86 @@ export async function recoverPendingCommentary(
   matchId: string,
   options?: CommentaryOptions,
 ): Promise<number> {
-  const pendingBalls = await BallModel.find({
-    matchId,
-    commentaryStatus: 'pending',
-  }).sort({ seq: 1 });
+  const result = await runCommentaryRecoverySweep(matchId, options);
+  return result.enqueued + result.terminalized;
+}
 
-  for (const ball of pendingBalls) {
-    enqueueBallCommentary(ball, options);
+export type CommentaryShutdownResult = {
+  finished: boolean;
+  remaining: number;
+  droppedQueued: number;
+  graceMs: number;
+};
+
+export async function shutdownCommentary(
+  graceMs: number = getCommentaryShutdownGraceMs(),
+  logger: CommentaryLogger = defaultLogger,
+): Promise<CommentaryShutdownResult> {
+  acceptingCommentaryJobs = false;
+  for (const timer of recoveryTimers.values()) {
+    clearInterval(timer);
   }
-  return pendingBalls.length;
+  recoveryTimers.clear();
+
+  const droppedQueued = queuedJobs.length;
+  queuedJobs.length = 0;
+  for (const key of queuedKeys) {
+    inFlightKeys.delete(key);
+    saturationFirstSeen.delete(key);
+  }
+  queuedKeys.clear();
+
+  const active = [...activeJobPromises];
+  const boundedGraceMs = Math.max(0, graceMs);
+  if (active.length === 0) {
+    logger('info', {
+      event: 'commentary_shutdown_drain_completed',
+      activeJobs: 0,
+      remaining: 0,
+      droppedQueued,
+      graceMs: boundedGraceMs,
+    });
+    return { finished: true, remaining: 0, droppedQueued, graceMs: boundedGraceMs };
+  }
+
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<'timeout'>((resolve) => {
+    timer = setTimeout(() => resolve('timeout'), boundedGraceMs);
+  });
+  const outcome = await Promise.race([
+    Promise.allSettled(active).then(() => 'drained' as const),
+    timeout,
+  ]);
+  if (timer) {
+    clearTimeout(timer);
+  }
+  const finished = outcome === 'drained';
+  const remaining = activeJobPromises.size;
+  logger(finished ? 'info' : 'warn', {
+    event: finished ? 'commentary_shutdown_drain_completed' : 'commentary_shutdown_drain_timeout',
+    remaining,
+    droppedQueued,
+    graceMs: boundedGraceMs,
+  });
+  return { finished, remaining, droppedQueued, graceMs: boundedGraceMs };
 }
 
 export function resetCommentaryState(): void {
   roundRobinIndex = 0;
+  acceptingCommentaryJobs = true;
   inFlightKeys.clear();
   queuedJobs.length = 0;
+  queuedKeys.clear();
+  activeJobPromises.clear();
   activeJobs = 0;
   modelCooldowns.clear();
+  modelRecentFailures.clear();
+  recoverySweepActive = false;
+  saturationFirstSeen.clear();
+  for (const timer of recoveryTimers.values()) {
+    clearInterval(timer);
+  }
+  recoveryTimers.clear();
   for (const resolve of [...pendingSleepResolvers]) {
     resolve();
   }

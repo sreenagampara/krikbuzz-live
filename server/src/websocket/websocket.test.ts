@@ -1,3 +1,4 @@
+import WebSocket from 'ws';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { connectToDatabase, disconnectFromDatabase } from '../config/db.js';
 import { BallModel } from '../models/Ball.js';
@@ -373,5 +374,69 @@ describe('WebSocket, broadcasting and replay', () => {
 
     expect(viewerA.events.map((item) => item.type)).toEqual(['prediction:opened', 'prediction:locked']);
     expect(viewerB.events.map((item) => item.type)).toEqual(['prediction:opened', 'prediction:locked']);
+  });
+
+  it('terminates and unregisters a viewer when sending a terminal event fails', () => {
+    const terminate = vi.fn();
+    const fakeSocket = {
+      readyState: WebSocket.OPEN,
+      bufferedAmount: 0,
+      send: (_payload: string, cb?: (err?: Error) => void) => {
+        cb?.(new Error('socket write failed'));
+      },
+      close: vi.fn(),
+      terminate,
+    } as unknown as WebSocket;
+
+    const viewer = registerViewer('demo', fakeSocket, 0);
+    viewer.replayDone = true;
+    expect(activeViewerCount('demo')).toBe(1);
+    broadcastMatchEvent('demo', {
+      type: 'commentary',
+      seq: 1,
+      commentary: null,
+      commentaryStatus: 'failed',
+    });
+    expect(terminate).toHaveBeenCalledTimes(1);
+    expect(activeViewerCount('demo')).toBe(0);
+  });
+
+  it('lets a reconnecting client receive current MongoDB commentary statuses', async () => {
+    await seedDemoMatch();
+    testServer = await startTestServer();
+    const { ball } = await commitDelivery('demo', normalDraft(4));
+    await BallModel.updateOne(
+      { _id: ball._id },
+      { $set: { commentary: null, commentaryStatus: 'failed' } },
+    );
+
+    const firstViewer = await connectViewer(testServer.port, 'matchId=demo&since=0');
+    const initial = await firstViewer.waitFor((item) => item.type === 'ball' && item.seq === ball.seq);
+    expect((initial.ball as Record<string, unknown>).commentaryStatus).toBe('failed');
+
+    firstViewer.ws.terminate();
+    await waitForViewerCount('demo', 0);
+
+    const reconnected = await connectViewer(testServer.port, 'matchId=demo&since=0');
+    const replayed = await reconnected.waitFor((item) => item.type === 'ball' && item.seq === ball.seq);
+    expect((replayed.ball as Record<string, unknown>).commentaryStatus).toBe('failed');
+  });
+
+  it('terminates an unresponsive viewer during shutdown after a short grace', async () => {
+    const terminate = vi.fn();
+    const fakeSocket = {
+      readyState: WebSocket.OPEN,
+      bufferedAmount: 0,
+      send: vi.fn(),
+      close: vi.fn(),
+      terminate,
+    } as unknown as WebSocket;
+
+    registerViewer('demo', fakeSocket, 0);
+    expect(activeViewerCount('demo')).toBe(1);
+    closeAllViewers(10);
+    expect(fakeSocket.close).toHaveBeenCalledWith(1001, 'Server shutting down');
+    expect(activeViewerCount('demo')).toBe(0);
+    await vi.waitFor(() => expect(terminate).toHaveBeenCalledTimes(1), { timeout: 1_000 });
   });
 });

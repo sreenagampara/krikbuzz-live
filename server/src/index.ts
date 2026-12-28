@@ -3,7 +3,7 @@ import { connectToDatabase, disconnectFromDatabase } from './config/db.js';
 import { createApp } from './app.js';
 import { getEnv } from './config/env.js';
 import { reconstructMatch, seedDemoMatch } from './modules/matches/matchService.js';
-import { recoverPendingCommentary } from './modules/ai/commentary.js';
+import { recoverPendingCommentary, shutdownCommentary, startPeriodicCommentaryRecovery } from './modules/ai/commentary.js';
 import { handleViewerConnected, handleViewerDisconnected, shutdownSimulators } from './modules/simulator/simulator.js';
 import { attachWebSocketServer, closeAllViewers } from './websocket/registry.js';
 
@@ -26,6 +26,7 @@ async function main() {
     if (recovered > 0) {
       console.log(`Queued commentary recovery for ${recovered} pending ball(s)`);
     }
+    startPeriodicCommentaryRecovery(demo.matchId);
   } catch (error) {
     console.error('Demo match initialization failed:', error instanceof Error ? error.message : error);
     process.exit(1);
@@ -39,6 +40,25 @@ async function main() {
     console.log(`Backend listening on port ${port}`);
   });
 
+  const closeWithTimeout = (close: (callback: () => void) => void, timeoutMs: number): Promise<void> =>
+    new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) {
+          return;
+        }
+        done = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      try {
+        close(finish);
+      } catch {
+        finish();
+      }
+    });
+
   let shuttingDown = false;
   const shutdown = async () => {
     if (shuttingDown) {
@@ -47,8 +67,9 @@ async function main() {
     shuttingDown = true;
     closeAllViewers();
     shutdownSimulators();
-    await new Promise<void>((resolve) => wss.close(() => resolve()));
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await shutdownCommentary();
+    await closeWithTimeout((callback) => wss.close(callback), 1000);
+    await closeWithTimeout((callback) => server.close(callback), 1000);
     await disconnectFromDatabase();
     process.exit(0);
   };
